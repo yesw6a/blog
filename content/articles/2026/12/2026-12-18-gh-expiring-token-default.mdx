@@ -1,0 +1,96 @@
+---
+title: 凭证从"一个字符串"变成"一对东西"：GitHub CLI 默认签发过期 token 之后
+description: GitHub CLI v2.108.0 起，gh auth login 默认申请会过期的凭证，由 gh 自动刷新。这条变更看着只是登录细节，实际会把"把 token 抄进环境变量"的旧习惯一批批打断。本文按官方 issue 与发布说明核对变更范围，逐条梳理几小时后才暴露的故障形态，以及刷新链路该怎么当基础设施来对待。
+publishedAt: 2026-12-18
+category: tools-productivity
+tags:
+  - GitHub CLI
+  - 凭证管理
+  - Token 刷新
+  - 开发者工具
+  - CI
+  - AIGC
+draft: false
+rss: true
+AIGC:
+  Label: '1'
+  ContentProducer: 001191440300708461136T1XGW3
+---
+
+GitHub CLI 的 v2.108.0 把 `gh auth login` 的默认凭证换成了会过期的那种。官方在 12 月 15 日的 [issue #15361](https://github.com/cli/cli/issues/15361) 里把影响范围、症状和退出办法写得相当细，[v2.108.0 的发布说明](https://github.com/cli/cli/releases/tag/v2.108.0) 也确认了对应条目。
+
+这条变更在发布说明里只占一行，但它动的是一个几乎所有 CI、脚本、开发机都在用的东西。值得写一篇，是因为它不属于"升级后立刻报错"的那类改动——大多数人在升级当天什么都不会感觉到，故障要等到几小时之后。
+
+## 一、先把 v2.108.0 的变更清单核清楚
+
+官方口径下，与这次默认化直接相关的条目如下：
+
+| 项目 | 官方表述 |
+| --- | --- |
+| 生效版本 | v2.108.0 起，`gh auth login` 默认申请过期凭证 |
+| 生效范围 | 仅浏览器或设备码流程的新登录；既有登录保持原样 |
+| 不受影响 | `--with-token` 导入的 token；`GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN` |
+| 服务端支持 | github.com、ghe.com，以及 GitHub Enterprise Server 3.23 及以后 |
+| 退出方式 | 单次 `gh auth login --no-expiring`；默认关闭用 `gh config set expiring_credentials disabled` |
+| 识别方式 | `gh auth status` 显示 `Expiring token that gh refreshes automatically` |
+
+同一版里还有两处安全修复：`gh codespace cp` 的端点兼容问题，以及脚本扩展的 commit manifest 可能把 `gh extension upgrade` 指向其他扩展。这两条与凭证无关，但既然要升到 v2.108.0，顺带也就修了。另外 `gh skill install` 的批量安装性能提升，官方给的数字是平均 37 倍、最快 110 倍。
+
+要注意"过期凭证"并非这一版新造的能力：issue 里写明它从 v2.103.0 起作为可选项存在，这一版只是把它变成默认。也就是说，之前的两年里，选不选是用户的事；现在不选才需要主动动作。
+
+## 二、凭证从一个字符串，变成一对有生命周期的对象
+
+过去 `gh auth login` 拿到的是一个长期有效的 token，写进 `hosts.yml`，之后每一次 API 调用、每一次 HTTPS Git 操作都复用它。它的生命周期问题只有一个：什么时候泄露，什么时候手动作废。
+
+过期凭证是成对出现的：一个短命的 access token 用于请求，一个 refresh token 用于在快过期时换一对新的。刷新由 `gh` 自己做，正常情况下用户无感。官方在发布说明里对应的描述是"刷新凭据时不中断"。
+
+变的是责任边界。以前凭证的有效性由签发方保证，调用方不用管；现在凭证的有效性由**本地那个 gh 进程**保证——它要能写配置目录、能写状态目录、能写系统钥匙串，还要有机会跑完刷新。这三件事里任何一件不成立，凭证就会在几小时后失效，而报错信息往往不会指向真正的原因。
+
+## 三、四类几小时后才炸的用法
+
+官方 issue 专门列了一节"常见问题"，这四类是其中最容易被误判成"GitHub 挂了"的：
+
+**其一，HTTPS 方式拉代码，登录几小时后开始失败。** 根因是没有把 `gh` 设为 Git 的 credential helper。`gh auth login` 过程中会询问是否设置，跳过的人就会掉进来。补救是 `gh auth setup-git`，只想给单一主机设置就用 `gh auth setup-git --hostname github.com`。
+
+**其二，某个工具在拿到 token 几小时后失效。** 典型做法是 `gh auth token` 输出一次、抄进环境变量或密钥库，之后长期使用。那一份拷贝不会跟着刷新。
+
+**其三，`gh` 反复要求重新登录。** 可能是刷新过程中 `gh` 被 kill 掉，也可能是 refresh token 已过期，或这份凭证在别处已经被刷新过一次。
+
+**其四，共享同一份凭证的机器或容器，只有一台能用。** 每刷新一次，refresh token 就被替换，旧的随即失效。把同一份凭证复制到多台机器上的常规操作，在这套机制下会变成"谁先刷新谁活着"。官方建议是每台机器各自登录，或干脆退出过期凭证。
+
+还有一类属于环境限制而非用法错误：**沙箱或容器里 `gh` 无法写入配置、状态目录和钥匙串**，刷新无处落地。这种环境要么让 `gh` 在沙箱外跑，要么放行这些写入。
+
+## 四、把刷新链路当作基础设施来维护
+
+如果选择留在默认行为，需要落实的是六件具体的小事，全部出自官方 issue：
+
+1. HTTPS 协议下把 `gh` 设为 credential helper，用 `gh auth setup-git` 一次设好。
+2. Git 用 2.46 或更新版本，旧版本会缓存 token。
+3. 别的工具要 token 时，让它每次执行 `gh auth token` 现取，不要缓存结果。
+4. `gh` 在刷新时不要打断它，中途 kill 可能留下无效凭证。
+5. 其他 credential helper 里存过旧副本的，用 `git credential reject` 清掉。
+6. 需要用非过期凭证时明确指定，而不是让默认值随机决定。
+
+第 3 条是最容易在团队里被违反的。把"取 token"从一次性动作改成每调用一次都执行，意味着脚本里那些 `TOKEN=$(gh auth token)` 的写法要重新检查一遍——短期看是小事，长期看是把凭证的作用域重新收回到进程内。
+
+## 五、什么时候该走退出路径
+
+官方给了明确的退出方式：单次登录用 `--no-expiring`，或者把 `expiring_credentials` 设为 `disabled` 让它成为默认；`--no-expiring=false` 可以覆盖配置，只对那一次登录生效。
+
+另一处容易踩的细节：旧参数 `--expiring` 已被废弃，不再有任何效果；`--expiring=false` 仍然可用，作用是让本次登录改用非过期 token。维护脚本的人如果照着老文档写，会以为自己在控制行为，实际什么都没控制。
+
+真正值得考虑退出的场景不多。运行在 GitHub 之外、由平台注入 `GH_TOKEN` 的无状态 CI 本来就不受影响；反过来，任何"凭证会被复制到别处"的流程，恰恰是过期机制最能减少损失的地方——官方对这套设计的定位就是这个：泄露的 token 很快变得没用。
+
+唯一需要提前确认的是服务端版本。GitHub Enterprise Server 3.23 之前不支持过期凭证，会打印警告；这类环境在升级前，退出路径不是可选项，而是必需项。
+
+## 六、今天就能做的三件事
+
+一、`gh auth status` 看一眼当前凭证是哪一种，显示 `Expiring token that gh refreshes automatically` 就说明已在新机制里。
+
+二、`gh auth setup-git` 与 `git --version` 各跑一次，确认 credential helper 与 Git 版本都在要求范围内。
+
+三、在仓库里搜一遍 `gh auth token` 的用法，凡是把结果落进环境变量、密钥库或配置文件的位置，逐处确认它还需要不需要长期有效。
+
+这套机制本身不复杂，复杂的是它把"凭证会自己维持"这个隐含假设取消掉了。习惯取消得比机制慢，几小时后的失败通常就是这个时间差造成的。
+
+_（内容由AI生成，仅供参考）_
