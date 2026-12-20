@@ -1,0 +1,174 @@
+---
+title: TypeScript 7.1 把编译器 API 拆成七个入口：工具链该怎么接
+description: TypeScript 7.1 于 12 月 17 日发布到 npm 7.1.2。Go 版编译器补齐了 7.0 缺失的程序化 API，但形态从单一 ts.createProgram 变成按入口切分的客户端，并配套快照与分层文件系统。本文按官方公告逐条核对 API 入口、快照模型、es2026 目标与两个语法变化，再谈工具链迁移时真正要改的地方。
+publishedAt: 2026-12-20
+category: engineering-practice
+tags:
+  - TypeScript
+  - 编译器 API
+  - 前端工具链
+  - 构建
+  - AIGC
+draft: false
+rss: true
+AIGC:
+  Label: '1'
+  ContentProducer: 001191440300708461136T1XGW3
+---
+
+TypeScript 7.0 把编译器核心从 JavaScript 迁到了 Go，代价是暂时砍掉了程序化 API。这件事在 8 月发布时就已经写明，只是当时被「8 到 12 倍全量构建提速」的标题盖过去了。三个多月后发布的 7.1 把这部分补了回来：npm 上 7.1.2 的时间戳是 2026 年 12 月 17 日（[GitHub Releases](https://github.com/microsoft/TypeScript/releases)），正式版公告在微软 TypeScript 博客（[Announcing TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/)），RC 的细节写在更早的 [7.1 RC 公告](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1-rc/)里。
+
+补回来的方式和以前不一样。旧版是 `ts.createProgram` 一个函数吃下所有东西；7.1 给的是七个按职责切开的入口，加上一套快照与分层文件系统。对只跑 `tsc` 的人来说这次升级几乎没有感知，对写 ESLint 插件、语言服务插件、构建脚本的人来说，这是要重写适配层的一次变化。
+
+## 一、这次发布的实际形态
+
+先把版本时间线摆清楚，避免把 beta、RC 和正式版的能力混在一起引用。
+
+| 时间 | 版本 | 说明 |
+| --- | --- | --- |
+| 2026-08-20 | 7.0.2 | Go 编译器首个稳定小版本，程序化 API 缺席 |
+| 2026-10-20 | 7.1 Beta | 引入新的 API 设计 |
+| 2026-12-04 | 7.1 RC | 补 content mapper 包的默认值与能力，新增 `--disableDynamicImportExtensionRewriting` |
+| 2026-12-17 | 7.1.2 | npm 上的当前版本 |
+
+RC 公告里对「自 Beta 以来」的变更描述很克制：API 功能增强、content mapper 包获得更强的能力与默认值、以及一个新开关。也就是说，7.1 的 API 主体在 10 月就已经定型，12 月这轮是在打磨默认行为和开关粒度。
+
+## 二、为什么 API 要拆成七个入口
+
+官方给的入口清单如下：
+
+- `typescript/sync`：同步编译器客户端
+- `typescript/async`：Promise 形式的等价实现
+- `typescript/fs`：请求作用域的完整文件系统与分层文件系统
+- `typescript/ast`：语法树节点类型与枚举（`SyntaxKind`、`ScriptTarget` 等）
+- `typescript/ast/is`：节点类型守卫
+- `typescript/ast/factory`：`create*` 与不可变 `update*` 函数
+- `typescript/wasm`：实验性 WebAssembly 入口
+
+拆的理由和编译器核心换语言直接相关：核心跑在 Go 进程里，工具与编译器之间变成跨进程或跨语言的结构化通信。把同步、异步、文件系统抽象、AST 访问分开，调用方就能只加载需要的那一层，不必为一次类型查询把整条链路都付出去。
+
+最小可用写法官方给的是这段：
+
+```javascript
+import { API, formatDiagnosticsWithColorAndContext, type Diagnostic } from "typescript/sync";
+
+using api = new API();
+
+const reportErrors = (diagnostics: readonly Diagnostic[]) => {
+  console.log(formatDiagnosticsWithColorAndContext(diagnostics, api));
+};
+
+const commandLineArgs = process.argv.slice(2);
+const parsedCommandLine = api.parseCommandLine(commandLineArgs);
+
+if (parsedCommandLine.errors.length > 0) {
+  reportErrors(parsedCommandLine.errors);
+  process.exit(1);
+}
+
+const program = api.createProgram(parsedCommandLine.fileNames, parsedCommandLine.options);
+const diagnostics = [
+  ...program.getGlobalDiagnostics(),
+  ...program.getProgramDiagnostics(),
+  ...program.getSyntacticDiagnostics(),
+  ...program.getSemanticDiagnostics(),
+];
+
+if (diagnostics.length > 0) {
+  reportErrors(diagnostics);
+}
+
+const emitResult = program.emit();
+if (emitResult.diagnostics.length > 0) {
+  reportErrors(emitResult.diagnostics);
+}
+```
+
+两个细节值得注意。第一是 `using`：`API` 对象和 `Program` 实例都是可释放资源，官方明确要求显式关闭或交给 `using` 管理。这条在常驻进程里最容易漏——以前 `createProgram` 拿到的对象让 GC 处理就行，现在不关会留下进程内资源。
+
+第二是诊断被拆成四组：全局、程序级、语法、语义。旧 API 里也有对应方法，但新写法把「必须先全拿到再统一报」变成显式的一件事，对只关心语法错误的工具（比如格式化前的粗筛）来说反而能少跑一半工作。
+
+## 三、快照与分层文件系统
+
+这是 7.1 里对工具链最有价值的部分，也是最容易被跳过的部分。官方给了两套文件系统构造方式：
+
+```text
+api.createSnapshot({ fileSystem, createPrograms })   // 创建原始快照
+api.update({ filesystem, ensurePrograms })           // 从旧快照生成新快照
+```
+
+`update` 返回的新快照里，`newProgram` 可以继承旧快照中已有的程序代码，`getProgram` 按 ID 取新快照中对应的程序。翻译成工程语言：改一个文件不必重建整个世界，只需要把「改了什么」告诉快照。
+
+文件系统的四种形态也说明了用途差异：
+
+| 构造函数 | 语义 |
+| --- | --- |
+| `createFileSystem(files)` | 只认给定文件，未列出的一律视为不存在 |
+| `createFileSystemWithLib(files)` | 在上一层的语义上，把编译器默认库挂成只读目录 |
+| `createFileSystemLayer(files)` | 覆盖选中文件，其余回落到底层快照或宿主文件系统 |
+| `createFileSystemFromSnapshot(oldSnapshot, extraFSLayer?)` | 从旧快照出发，再叠一层覆盖 |
+
+`createFileSystem` 的「未列出即不存在」是刻意的隔离，适合做可复现的检查与测试；`createFileSystemWithLib` 省掉手工罗列 `lib.d.ts` 的麻烦；`createFileSystemLayer` 才是增量编辑器的日常形态——只有被改的文件在覆盖层，其余照旧读。
+
+把这套东西和「构建耗时从分钟级压到秒级」放在一起看，7.1 真正给的不是更快的 `tsc`，而是让长期运行的进程（语言服务器、watch 构建、lint daemon）能按增量方式问编译器问题，而不是每次重建。
+
+## 四、`--target es2026` 稳定
+
+`es2026` 从 `esnext` 里毕业成了稳定目标，这一项与升级成本无关，纯粹是「能不能用」的问题。官方在 RC 公告里列的稳定库能力：
+
+- `Math.sumPrecise()`
+- `Iterator.concat()`
+- `JSON.rawJSON()`
+- `JSON.parse()` 的原文解析重载
+- `Error.isError()`
+- `Map` 与 `WeakMap` 的方法
+- `Uint8Array` 的 `toBase64()`、`setFromBase64()`、`toHex()`、`setFromHex()`，以及静态的 `Uint8Array.fromHex()`、`Uint8Array.fromBase64()`
+- `Array.fromAsync()`
+
+这份清单里对业务代码影响最直接的是 `Uint8Array` 的 base64 与 hex 系列。过去在浏览器与服务端之间搬二进制，要么装 `base64-js` 之类的包，要么手写 `btoa` 拼接——后者在非 Latin-1 内容上会静默出错。现在运行时原生提供，且 `setFromBase64` 是零中间字符串的路径。前提很清楚：运行时得真的实现这些方法，只把 `--target` 调上去只会让类型检查通过，跑起来是 `TypeError`。
+
+`JSON.rawJSON()` 解决的是另一类老问题：往 JSON 里塞一个已经序列化好的片段，以前得靠字符串拼接或 `JSON.parse` 来回转，现在可以保留原始文本不被二次转义。
+
+`--lib esnext` 同时拿到若干 Promise 与 Iterator 提案方法，官方对这部分说明很简短，只标注了来自 Oleksandr Tarasiuk 的实现。用它就意味着接受提案可能改动的风险。
+
+## 五、两个语法层面的变化
+
+### 环境模块的导入属性
+
+7.1 允许在 ambient module 声明里指定导入属性。官方公告给出的属性取值是 `type: 'json'`、`type: 'text'`、`type: 'bytes'`，并以 `declare module '*.css'`、`declare module '*.txt'` 这类声明为例说明类型对应关系；导入时属性必须与声明匹配，不匹配会报错。实现细节指向 PR #63931，由 Oleksandr Tarasiuk 完成。
+
+对工具链来说这补上了一块空白：以前 `with { type: 'json' }` 这种写法在 `declare module '*.json'` 面前无处安放，只能靠插件放宽类型，或者干脆放弃对声明文件的类型校验。
+
+### source phase imports
+
+`import source` 是 ECMAScript 层面的提案，7.1 跟进实现（PR #63915）。行为是用 `import source` 拿到的默认导入是 `AbstractModuleSource` 的惰性对象，而不是实例化后的执行结果；WebAssembly 场景下拿到的是 `WebAssembly.Module`。关键性质是保留身份，官方明确提到可以放进 `Map` 与 `Set` 当键。
+
+使用约束也在公告里写死了：需要 `--module` 为 `esnext`、`nodenext` 或 `preserve`，并对 `--lib`、`--target` 有配套要求。换句话说，这是给 ESM 原生环境准备的能力，CJS 输出路径上没有它。
+
+RC 阶段还补了一个 `--disableDynamicImportExtensionRewriting`。名字已经说明用途：动态 `import()` 的扩展名重写可以被关掉。对需要控制产物路径的工具（打包器、打包后的 Node 程序、以及那些按路径做资源定位的框架）来说，这是把一处隐式行为变成可选项。
+
+### content mapper
+
+RC 公告对 content mapper 包的表述是「更强的能力与默认值」，没有展开字段级细节。这块的背景是 7.0 把编译器核心迁到 Go 时程序化 API 缺席，多文件框架的语言工具需要额外方案；7.1 把映射层收进官方包，至少让「默认值由谁定」这件事有了答案。各框架侧的具体适配进度公告没写，这里不替它们下结论。
+
+## 六、迁移时的实践检查清单
+
+把上面的事实收敛成可执行的几条：
+
+1. 先确认运行时能力，再改 `--target`。`es2026` 的类型通过不等于运行时通过，尤其 `Uint8Array` 的 base64/hex 系列。
+2. 用了 `using` 的地方要确认编译目标支持显式资源管理，否则退回 `try/finally` 手动 `dispose()`。官方要求 API 与 Program 释放，这条不能省。
+3. 工具链里凡是直接 `require('typescript')` 拿 `createProgram` 的地方都要改。旧调用方式在 7.1 的入口设计下不再成立，这不是可选项。
+4. 长驻进程优先接快照而不是反复建 Program。`api.update` 的 `newProgram` 继承语义，是把增量做对的前提。
+5. `import source` 只用在真正的 ESM 输出上，CJS 路径不要指望。
+6. 动态导入的扩展名重写如果被工具依赖，明确写 `--disableDynamicImportExtensionRewriting`，不要依赖默认值变更。
+
+需要说明的是，第 3、4 条的具体改动量取决于各工具自己的适配节奏，官方公告只给了 API 契约，没有给迁移指南的完整迁移矩阵。这一点在没有实测前不宜给数字。
+
+## 资料来源
+
+- [TypeScript 7.1.2 及历史版本发布记录](https://github.com/microsoft/TypeScript/releases)，GitHub，7.1.2 发布于 2026-12-17
+- [Announcing TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/)，TypeScript 官方博客：API 七个入口、快照、文件系统构造、`es2026` 库清单、导入属性与 source phase imports
+- [Announcing TypeScript 7.1 RC](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1-rc/)，TypeScript 官方博客：自 Beta 以来的变更、`--disableDynamicImportExtensionRewriting`、content mapper 包说明
+- [PR #63931](https://github.com/microsoft/TypeScript/pull/63931)（环境模块导入属性）、[PR #63915](https://github.com/microsoft/TypeScript/pull/63915)（source phase imports）、[PR #64096](https://github.com/microsoft/TypeScript/pull/64096)（`es2026` 目标与声明文件）
+
+_（内容由AI生成，仅供参考）_
